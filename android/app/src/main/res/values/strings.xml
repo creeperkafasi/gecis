@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">Gecis</string>
+    <string name="service_label">Gecis edge</string>
+    <string name="service_description">Lets your computer\'s pointer cross onto this phone by pushing through the edge of its screen (gecis on the computer, connected over adb). It draws the edge effect and notices when the pointer reaches the edge that faces the computer. It can\'t see your screen, apps or keys, and collects nothing.</string>
+</resources>
