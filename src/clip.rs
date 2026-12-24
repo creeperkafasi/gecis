@@ -61,7 +61,7 @@ pub fn watch(phone: Arc<Phone>) {
             })
         };
         let Ok(mut child) = cmd.spawn() else {
-            println!("no wl-paste: install wl-clipboard to share the clipboard with the phone");
+            say!("no wl-paste: install wl-clipboard to share the clipboard with the phone");
             return;
         };
         for _ in BufReader::new(child.stdout.take().unwrap())
@@ -157,7 +157,7 @@ enum Source<'a> {
 fn to_phone_files(phone: &Phone, files: &[PathBuf]) {
     let total: u64 = files.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum();
     if total > MAX_BYTES {
-        println!(
+        say!(
             "copied {} MB of files: too much to send the phone (up to {} MB)",
             total >> 20,
             MAX_BYTES >> 20
@@ -194,7 +194,7 @@ fn to_phone(phone: &Phone, items: &[(String, String, Source)]) {
             Source::Bytes(b) => phone.put(&uri, &mut &b[..]),
         };
         if !ok {
-            println!("couldn't send {name} to the phone's clipboard (is the Gecis app up to date?)");
+            say!("couldn't send {name} to the phone's clipboard (is the Gecis app up to date?)");
             return;
         }
         put.push((uri, mime.clone()));
@@ -264,7 +264,7 @@ fn fetch_into(phone: &Phone, items: &[(String, String)], dir: &Path) -> Option<V
         let path = dir.join(&name);
         let f = File::create(&path).ok()?;
         if phone.fetch(uri, Stdio::from(f)).is_none() {
-            println!("couldn't read {name} from the phone");
+            say!("couldn't read {name} from the phone");
             let _ = std::fs::remove_file(&path);
             return None;
         }

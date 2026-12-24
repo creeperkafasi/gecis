@@ -82,6 +82,7 @@ adb devices                        # start your adb server as yourself first
 sudo ~/.cargo/bin/gecis            # phone right of the screen, until it says otherwise
 sudo ~/.cargo/bin/gecis --edge top # … or above it (left, right, top, bottom)
 sudo ~/.cargo/bin/gecis 100.64.0.7:5555   # a particular phone (adb serial)
+gecis --tui                        # with a status screen: connection, edge, latency, log
 gecis --demo                       # just play the laptop's film: no sudo, no phone
 ```
 
@@ -167,6 +168,7 @@ src/
   hypr.rs       Hyprland IPC, edges and monitors
   clip.rs       the shared clipboard, through wl-clipboard
   apk.rs        --install-apk: downloads the app and installs it
+  tui.rs        --tui: the status screen
   overlay.rs    the layer-shell surface
   membrane.rs   the film: a damped spring, rendered in software
 android/        the Gecis app (no dependencies beyond the Android framework)

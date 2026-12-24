@@ -23,6 +23,9 @@
 //! Reading keyboards needs root or the `input` group. Under sudo, gecis opens the devices and then drops back to the
 //! invoking user, so Wayland, Hyprland and adb run as you (start adb first with a plain `adb devices`).
 
+#[macro_use]
+mod tui;
+
 mod apk;
 mod clip;
 mod hid;
@@ -191,6 +194,7 @@ fn main() -> Result<()> {
     let mut edge = Edge::Right;
     let mut demo_only = false;
     let mut install_apk = false;
+    let mut tui = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -202,9 +206,11 @@ fn main() -> Result<()> {
             }
             "--demo" => demo_only = true,
             "--install-apk" => install_apk = true,
+            "--tui" => tui = true,
             "-h" | "--help" => {
                 println!(
                     "usage: gecis [--edge left|right|top|bottom] [adb serial]   (sudo, or the `input` group)\n       \
+                     gecis --tui [the same]             with a status screen\n       \
                      gecis --install-apk [adb serial]   the app onto the phone\n       \
                      gecis --demo [--edge …]            just the film"
                 );
@@ -256,6 +262,19 @@ fn main() -> Result<()> {
     });
     let (tx, rx) = mpsc::channel();
     let phone = Phone::start(serial, touchpad, edge, tx, wake);
+    tui::set_edge(edge);
+    let screen = tui
+        .then(|| {
+            tui::start(
+                phone.clone(),
+                || QUIT.load(Ordering::SeqCst),
+                || {
+                    QUIT.store(true, Ordering::SeqCst);
+                    wake();
+                },
+            )
+        })
+        .transpose()?;
     clip::watch(phone.clone());
 
     for (kind, label) in [("keyboard", "keyboards"), ("touchpad", "touchpads"), ("mouse", "mice")] {
@@ -268,7 +287,7 @@ fn main() -> Result<()> {
             })
             .map(|d| d.dev.name().unwrap_or("?"))
             .collect();
-        println!(
+        say!(
             "{label}: {}",
             if names.is_empty() {
                 "none".into()
@@ -277,7 +296,7 @@ fn main() -> Result<()> {
             }
         );
     }
-    println!(
+    say!(
         "the phone is {} {} (until it says otherwise): push through that edge; Right Ctrl switches outright",
         where_(edge),
         mon.name
@@ -313,6 +332,10 @@ fn main() -> Result<()> {
     let result = app.run(fds[0]);
     app.grab(false);
     app.hypr.set_cursor_hidden(false);
+    QUIT.store(true, Ordering::SeqCst);
+    if let Some(s) = screen {
+        let _ = s.join(); // gives the terminal back
+    }
     phone.close();
     result
 }
@@ -403,7 +426,7 @@ impl App {
             Err(_) => vec![],
         };
         if events.is_empty() {
-            println!("{} went away", devices[i].dev.name().unwrap_or("a device"));
+            say!("{} went away", devices[i].dev.name().unwrap_or("a device"));
             devices[i].dead = true;
             return;
         }
@@ -571,7 +594,7 @@ impl App {
         {
             if p.tries == 0 && !self.warned_strip {
                 self.warned_strip = true;
-                println!(
+                say!(
                     "the phone didn't report its pointer on the edge: is the Gecis app's \"Gecis edge\" accessibility service on? \
                      (input still crosses; Right Ctrl comes back)"
                 );
@@ -601,7 +624,7 @@ impl App {
             phone::Event::Screen { w, h } => self.screen = (w, h),
             phone::Event::Side(side) => self.set_side(side),
             phone::Event::Answering(false) if self.on_phone => {
-                println!("lost the phone's edge, so the pointer couldn't come back by it: back on the computer");
+                say!("lost the phone's edge, so the pointer couldn't come back by it: back on the computer");
                 self.enter_computer(false);
             }
             phone::Event::Answering(_) => {}
@@ -628,6 +651,7 @@ impl App {
             return;
         }
         self.edge = side;
+        tui::set_edge(side);
         self.phone_edge = None;
         self.placing = None;
         self.pressure = 0.0;
@@ -639,7 +663,7 @@ impl App {
             edge: side,
             output: self.mon.name.clone(),
         });
-        println!("the phone is now {} {}", where_(side), self.mon.name);
+        say!("the phone is now {} {}", where_(side), self.mon.name);
     }
 
     /// How long the phone's facing edge is, px.
@@ -693,10 +717,11 @@ impl App {
 
     fn enter_phone(&mut self, through_edge: bool) {
         if !self.phone.is_up() {
-            println!("phone not connected yet");
+            say!("phone not connected yet");
             return;
         }
         self.on_phone = true;
+        tui::set_on_phone(true);
         self.pressure = 0.0;
         self.shown = 0.0;
         self.grab(true);
@@ -719,14 +744,15 @@ impl App {
             self.arm();
         }
         if self.phone.has_control() {
-            println!("input → phone (push back through its edge, or tap Right Ctrl)");
+            say!("input → phone (push back through its edge, or tap Right Ctrl)");
         } else {
-            println!("input → phone (tap Right Ctrl to come back)");
+            say!("input → phone (tap Right Ctrl to come back)");
         }
     }
 
     fn enter_computer(&mut self, through_edge: bool) {
         self.on_phone = false;
+        tui::set_on_phone(false);
         self.placing = None;
         self.carry.clear();
         self.phone.control(json!({"t": "active", "on": false}));
@@ -754,6 +780,6 @@ impl App {
         self.hypr.set_cursor_hidden(false);
         self.pressure = 0.0;
         self.shown = 0.0;
-        println!("input → computer");
+        say!("input → computer");
     }
 }

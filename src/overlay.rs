@@ -47,7 +47,7 @@ pub fn spawn(edge: Edge, output: String) -> Sender {
     let (tx, rx) = channel::channel();
     std::thread::spawn(move || {
         if let Err(e) = run(edge, output, rx) {
-            eprintln!("overlay: {e:#} (crossing still works, without the effect)");
+            say!("overlay: {e:#} (crossing still works, without the effect)");
         }
     });
     tx

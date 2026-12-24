@@ -10,6 +10,7 @@
 //! A background thread keeps them open: when the stream dies or stalls (wireless adb on a roaming network), it waits
 //! for the phone and reopens it, registering the devices afresh.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
@@ -32,6 +33,7 @@ const RETRY: Duration = Duration::from_secs(2);
 const HEARTBEAT: Duration = Duration::from_secs(5);
 const PROBE: Duration = Duration::from_secs(4); // a round trip slower than this counts as a stalled connection
 const PING: Duration = Duration::from_secs(1); // the Gecis app is pinged this often…
+const LATENCIES: usize = 300; // round trips kept for the TUI's graph
 const SILENT: Duration = Duration::from_millis(3500); // …and counts as gone after this long without a word
 
 pub enum Event {
@@ -123,6 +125,8 @@ pub struct Phone {
     clip_in: Mutex<Option<ChildStdin>>, // …and where it reads (apart: a write stuck on it mustn't keep it from being killed)
     answering: AtomicBool,              // the Gecis app on `control` is talking
     heard: Mutex<Instant>,              // when it last did
+    pinged: Mutex<VecDeque<Instant>>,   // pings it hasn't answered yet
+    latency: Mutex<VecDeque<u64>>,      // its answers' round trips, ms
     revived: Mutex<Option<Instant>>,    // when its service was last restarted ([Phone::revive])
     keys: Mutex<Keys>,
     epoch: AtomicU64,
@@ -154,6 +158,8 @@ impl Phone {
             clip_in: Mutex::new(None),
             answering: AtomicBool::new(false),
             heard: Mutex::new(Instant::now()),
+            pinged: Mutex::default(),
+            latency: Mutex::default(),
             revived: Mutex::new(None),
             keys: Mutex::new(Keys::default()),
             epoch: AtomicU64::new(0),
@@ -182,7 +188,12 @@ impl Phone {
         (self.wake)();
     }
 
-    fn serial(&self) -> Option<String> {
+    /// Round trips to the Gecis app in ms, one a second, oldest first.
+    pub fn latency(&self) -> Vec<u64> {
+        self.latency.lock().unwrap().iter().copied().collect()
+    }
+
+    pub fn serial(&self) -> Option<String> {
         self.serial.lock().unwrap().clone()
     }
 
@@ -211,7 +222,7 @@ impl Phone {
                     drop(lost);
                     if !self.reachable() {
                         // the stream can't tell: writes still fit the pipe on a dead link
-                        println!("phone connection stalled");
+                        say!("phone connection stalled");
                         self.lose(self.epoch.load(Ordering::SeqCst));
                         if let Some(s) = self.serial().filter(|s| is_address(s)) {
                             self.adb(&["disconnect", &s], PROBE); // the next attempt connects afresh
@@ -319,7 +330,7 @@ impl Phone {
         } else {
             String::new()
         };
-        println!(
+        say!(
             "phone connected ({}){ready}",
             self.serial().unwrap_or("adb default".into())
         );
@@ -342,7 +353,7 @@ impl Phone {
     fn open_clip(self: &Arc<Self>) {
         let out = self.adb(&["shell", "pm", "path", "dev.denizt.gecis"], PROBE);
         let Some(apk) = out.lines().find_map(|l| l.trim().strip_prefix("package:")) else {
-            println!("the Gecis app isn't installed: no shared clipboard");
+            say!("the Gecis app isn't installed: no shared clipboard");
             return;
         };
         let mut cmd = Command::new("adb");
@@ -485,7 +496,7 @@ impl Phone {
         self.drop_control();
         self.close_clip();
         if !self.stopping.load(Ordering::SeqCst) {
-            println!("phone connection lost; reconnecting…");
+            say!("phone connection lost; reconnecting…");
             self.emit(Event::Up(false));
         }
         let (lock, cv) = &self.lost;
@@ -529,6 +540,7 @@ impl Phone {
         let reader = stream.try_clone().unwrap();
         *self.control.lock().unwrap() = Some((stream, port));
         *self.heard.lock().unwrap() = Instant::now();
+        self.pinged.lock().unwrap().clear();
         // A connection that accepts but never answers (the app wedged) must not count: everything waits for its
         // first word, and it's pinged; silent for SILENT, it's dropped and connected afresh on the heartbeat.
         let p = self.clone();
@@ -539,10 +551,11 @@ impl Phone {
                     return;
                 }
                 if p.heard.lock().unwrap().elapsed() > SILENT {
-                    println!("the Gecis app stopped answering; reconnecting");
+                    say!("the Gecis app stopped answering; reconnecting");
                     p.drop_control_if(port);
                     return;
                 }
+                p.pinged.lock().unwrap().push_back(Instant::now());
                 p.control(json!({"t": "ping"}));
             }
         });
@@ -557,7 +570,7 @@ impl Phone {
                 answered = true;
                 *p.heard.lock().unwrap() = Instant::now();
                 if !p.answering.swap(true, Ordering::SeqCst) {
-                    println!("Gecis app connected: the phone's side of the edge is live");
+                    say!("Gecis app connected: the phone's side of the edge is live");
                     p.emit(Event::Answering(true));
                 }
                 match v["t"].as_str() {
@@ -567,6 +580,15 @@ impl Phone {
                     }),
                     Some("edge") => p.emit(Event::Edge(v["y"].as_f64())),
                     Some("cross") => p.emit(Event::Cross(v["y"].as_f64().unwrap_or(0.0))),
+                    Some("pong") => {
+                        if let Some(sent) = p.pinged.lock().unwrap().pop_front() {
+                            let mut l = p.latency.lock().unwrap();
+                            if l.len() == LATENCIES {
+                                l.pop_front();
+                            }
+                            l.push_back(sent.elapsed().as_millis() as u64);
+                        }
+                    }
                     Some("side") => {
                         if let Some(side) = v["side"].as_str().and_then(Edge::parse) {
                             p.emit(Event::Side(side));
@@ -587,28 +609,53 @@ impl Phone {
     /// Android kills the app, the service can stay enabled but never bound again ("crashed"), or bound without its
     /// socket.
     fn revive(&self) {
-        const SERVICE: &str = "dev.denizt.gecis/dev.denizt.gecis.EdgeService";
-        {
-            let mut last = self.revived.lock().unwrap();
-            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
-                return;
-            }
-            *last = Some(Instant::now());
+        let last = *self.revived.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(20)) {
+            self.restart_service();
         }
+    }
+
+    /// Turns the app's edge service off and on again, if it's on.
+    pub fn restart_service(&self) {
+        const SERVICE: &str = "dev.denizt.gecis/dev.denizt.gecis.EdgeService";
+        *self.revived.lock().unwrap() = Some(Instant::now()); // it's gone for a moment: no reviving meanwhile
         let key = "enabled_accessibility_services";
         let on = self
             .adb(&["shell", "settings", "get", "secure", key], PROBE)
             .trim()
             .to_string();
         if !on.split(':').any(|s| s == SERVICE) {
-            return; // turned off, or not installed: that's for the person to do
+            say!("the phone's \"Gecis edge\" accessibility service is off: turn it on there");
+            return;
         }
         let off: Vec<&str> = on.split(':').filter(|s| !s.is_empty() && *s != SERVICE).collect();
         let off = off.join(":");
         // one command, so losing the link in between can't leave it off; apart, or the system may only see the second
         let restart = format!("settings put secure {key} '{off}'; sleep 1; settings put secure {key} '{on}'");
         self.adb(&["shell", &restart], Duration::from_secs(10));
-        println!("the Gecis app's edge service wasn't answering: restarted it");
+        say!("restarted the Gecis app's edge service");
+    }
+
+    /// Puts the phone on another side of the screen, as touching it to that side's sticker does: the app remembers
+    /// it, moves its own edge and tells us.
+    pub fn move_to(&self, side: Edge) {
+        if !self.has_control() {
+            self.emit(Event::Side(side));
+            return;
+        }
+        let uri = format!("gecis://side/{}", side.name());
+        self.adb(
+            &[
+                "shell",
+                "am",
+                "start",
+                "-a",
+                "android.nfc.action.NDEF_DISCOVERED",
+                "-d",
+                &uri,
+            ],
+            PROBE,
+        );
     }
 
     /// Drops the connection to the Gecis app if it is still the one on `port`.
@@ -620,7 +667,7 @@ impl Phone {
 
     fn drop_control(&self) {
         if self.answering.swap(false, Ordering::SeqCst) {
-            println!("Gecis app disconnected");
+            say!("Gecis app disconnected");
             self.emit(Event::Answering(false));
             self.emit(Event::Edge(None));
         }
