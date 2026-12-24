@@ -1,17 +1,26 @@
 //! The laptop's side of the film: a click-through layer-shell surface over the whole crossing monitor (the shockwave
 //! crosses it), drawn only while the film moves (a frame callback per frame then, nothing at rest).
+//! On Niri, a strip of it along the crossing edge takes the pointer, to notice the cursor there; it also hides the cursor (by accepting pointer input on the overlay and setting an empty cursor) and
+//! warps it back on return via `zwlr_virtual_pointer_v1`.
 
+use std::sync::Mutex;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Region},
-    delegate_compositor, delegate_layer, delegate_output, delegate_registry, delegate_shm,
+    delegate_compositor, delegate_layer, delegate_output, delegate_pointer, delegate_registry, delegate_seat,
+    delegate_shm,
     output::{OutputHandler, OutputState},
     reexports::calloop::{EventLoop, channel},
     reexports::calloop_wayland_source::WaylandSource,
+    reexports::protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{Shape, WpCursorShapeDeviceV1},
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
+    seat::{
+        Capability, SeatHandler, SeatState,
+        pointer::{PointerEvent, PointerEventKind, PointerHandler, cursor_shape::CursorShapeManager},
+    },
     shell::{
         WaylandSurface,
         wlr_layer::{
@@ -21,13 +30,26 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler, slot::SlotPool},
 };
 use wayland_client::{
-    Connection, QueueHandle,
+    Connection, Dispatch, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_output, wl_shm, wl_surface},
+    protocol::{wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
 };
 
-use crate::hypr::Edge;
+use crate::compositor::Edge;
 use crate::membrane::Membrane;
+
+/// How wide the strip that notices the cursor is, px. Clicks on it don't reach the window below.
+const STRIP: i32 = 2;
+
+/// Where along the crossing edge the cursor is, while it is on the strip.
+static ON_EDGE: Mutex<Option<f64>> = Mutex::new(None);
+
+pub fn on_edge() -> Option<f64> {
+    *ON_EDGE.lock().unwrap()
+}
 
 pub enum Msg {
     /// pressure `p` at `y` along the edge (output-local); p = 0 lets go
@@ -38,49 +60,68 @@ pub enum Msg {
     Arrive { y: f32 },
     /// the phone moved: draw along this edge of this output from now on
     Retarget { edge: Edge, output: String },
+    /// capture pointer on the overlay and set a blank cursor (Niri)
+    HideCursor(bool),
+    /// warp cursor to global `(x, y)` within global bounding box `[bx, by, bw, bh]` (Niri)
+    WarpCursor { x: f64, y: f64, bounds: [f64; 4] },
 }
 
 pub type Sender = channel::Sender<Msg>;
 
 /// Starts the overlay on its own thread, on the output named `output` (any output if it isn't found).
-pub fn spawn(edge: Edge, output: String) -> Sender {
+/// `sense`: notice the cursor on the edge ([on_edge]).
+pub fn spawn(edge: Edge, output: String, sense: bool) -> Sender {
     let (tx, rx) = channel::channel();
     std::thread::spawn(move || {
-        if let Err(e) = run(edge, output, rx) {
+        if let Err(e) = run(edge, output, sense, rx) {
             say!("overlay: {e:#} (crossing still works, without the effect)");
         }
     });
     tx
 }
 
-fn run(edge: Edge, output_name: String, rx: channel::Channel<Msg>) -> Result<()> {
+fn run(edge: Edge, output_name: String, sense: bool, rx: channel::Channel<Msg>) -> Result<()> {
     let conn = Connection::connect_to_env().context("no Wayland display")?;
     let (globals, mut queue) = registry_queue_init::<Overlay>(&conn)?;
     let qh = queue.handle();
     let compositor = CompositorState::bind(&globals, &qh).context("wl_compositor")?;
     let layer_shell = LayerShell::bind(&globals, &qh).context("layer shell")?;
     let shm = Shm::bind(&globals, &qh).context("wl_shm")?;
+    let shapes = CursorShapeManager::bind(&globals, &qh).ok();
+    let vpm = globals.bind::<ZwlrVirtualPointerManagerV1, _, _>(&qh, 1..=2, ()).ok();
     let mut state = Overlay {
+        conn: conn.clone(),
         compositor,
         layer_shell,
         registry: RegistryState::new(&globals),
         outputs: OutputState::new(&globals, &qh),
+        seats: SeatState::new(&globals, &qh),
         shm,
         pool: None,
         layer: None,
+        seat: None,
+        pointer: None,
+        shapes,
+        shape: None,
+        entered: None,
+        sense,
+        vpm,
+        vpointer: None,
+        cursor_hidden: false,
         width: 0,
         height: 0,
         edge,
         film: Membrane::default(),
         animating: false,
         last: Instant::now(),
+        start: Instant::now(),
     };
-    queue.roundtrip(&mut state)?; // output names
+    queue.roundtrip(&mut state)?; // output names & seat capabilities
     state.place(&qh, &output_name);
     state.pool = Some(SlotPool::new(1920 * 1080 * 4, &state.shm)?);
 
     let mut event_loop: EventLoop<Overlay> = EventLoop::try_new()?;
-    WaylandSource::new(conn.clone(), queue)
+    WaylandSource::new(conn, queue)
         .insert(event_loop.handle())
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let handle = qh.clone();
@@ -98,6 +139,14 @@ fn run(edge: Edge, output_name: String, rx: channel::Channel<Msg>) -> Result<()>
                         state.place(&handle, &output);
                         return;
                     }
+                    Msg::HideCursor(hidden) => {
+                        state.set_cursor_hidden(&handle, hidden);
+                        return;
+                    }
+                    Msg::WarpCursor { x, y, bounds } => {
+                        state.warp_cursor(&handle, x, y, bounds);
+                        return;
+                    }
                 }
                 state.wake(&handle);
             }
@@ -109,25 +158,39 @@ fn run(edge: Edge, output_name: String, rx: channel::Channel<Msg>) -> Result<()>
 }
 
 struct Overlay {
+    conn: Connection,
     compositor: CompositorState,
     layer_shell: LayerShell,
     registry: RegistryState,
     outputs: OutputState,
+    seats: SeatState,
     shm: Shm,
     pool: Option<SlotPool>,
     layer: Option<LayerSurface>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    shapes: Option<CursorShapeManager>,
+    shape: Option<WpCursorShapeDeviceV1>,
+    entered: Option<u32>, // the pointer is on the surface: its enter event's serial
+    sense: bool,
+    vpm: Option<ZwlrVirtualPointerManagerV1>,
+    vpointer: Option<ZwlrVirtualPointerV1>,
+    cursor_hidden: bool,
     width: u32,
     height: u32,
     edge: Edge,
     film: Membrane,
     animating: bool,
     last: Instant,
+    start: Instant,
 }
 
 impl Overlay {
     /// (Re)creates the surface over the whole of the output named `output_name` (any output if it isn't found).
     fn place(&mut self, qh: &QueueHandle<Self>, output_name: &str) {
         self.layer = None; // dropping it destroys the old surface
+        self.entered = None;
+        *ON_EDGE.lock().unwrap() = None;
         self.width = 0;
         self.height = 0;
         self.animating = false;
@@ -143,11 +206,90 @@ impl Overlay {
         layer.set_size(0, 0);
         layer.set_exclusive_zone(-1); // over bars too
         layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-        if let Ok(nothing) = Region::new(&self.compositor) {
-            layer.wl_surface().set_input_region(Some(nothing.wl_region())); // clicks go through
+        self.layer = Some(layer);
+        self.set_input();
+    }
+
+    /// What of the surface takes the pointer: all of it while the cursor is hidden, else at most the strip along the
+    /// edge; clicks go through the rest.
+    fn set_input(&self) {
+        let Some(layer) = &self.layer else { return };
+        let surface = layer.wl_surface();
+        if self.cursor_hidden {
+            surface.set_input_region(None);
+        } else if let Ok(region) = Region::new(&self.compositor) {
+            if self.sense {
+                let (w, h) = (self.width as i32, self.height as i32);
+                match self.edge {
+                    Edge::Left => region.add(0, 0, STRIP, h),
+                    Edge::Right => region.add(w - STRIP, 0, STRIP, h),
+                    Edge::Top => region.add(0, 0, w, STRIP),
+                    Edge::Bottom => region.add(0, h - STRIP, w, STRIP),
+                }
+            }
+            surface.set_input_region(Some(region.wl_region()));
         }
         layer.commit();
-        self.layer = Some(layer);
+    }
+
+    /// The cursor over the surface: none while hidden, else the usual arrow.
+    fn set_cursor(&self) {
+        let (Some(pointer), Some(serial)) = (&self.pointer, self.entered) else {
+            return;
+        };
+        if self.cursor_hidden {
+            pointer.set_cursor(serial, None, 0, 0);
+        } else if let Some(shape) = &self.shape {
+            shape.set_shape(serial, Shape::Default);
+        }
+    }
+
+    /// Where along the edge a point of the surface is, if it is on the strip.
+    fn strip_at(&self, (x, y): (f64, f64)) -> Option<f64> {
+        let (w, h, strip) = (self.width as f64, self.height as f64, STRIP as f64);
+        let on = match self.edge {
+            Edge::Left => x < strip,
+            Edge::Right => x >= w - strip,
+            Edge::Top => y < strip,
+            Edge::Bottom => y >= h - strip,
+        };
+        (self.sense && on).then_some(if self.edge.sideways() { y } else { x })
+    }
+
+    fn virtual_pointer(&mut self, qh: &QueueHandle<Self>) -> Option<&ZwlrVirtualPointerV1> {
+        if self.vpointer.is_none()
+            && let (Some(vpm), Some(seat)) = (&self.vpm, &self.seat)
+        {
+            self.vpointer = Some(vpm.create_virtual_pointer(Some(seat), qh, ()));
+        }
+        self.vpointer.as_ref()
+    }
+
+    fn set_cursor_hidden(&mut self, qh: &QueueHandle<Self>, hidden: bool) {
+        self.cursor_hidden = hidden;
+        self.set_input();
+        self.set_cursor(); // already on the strip: no enter event will come
+        if !hidden {
+            let t = self.start.elapsed().as_millis() as u32;
+            if let Some(vp) = self.virtual_pointer(qh) {
+                // 0-delta motion brings Niri's pointer_visibility back to Visible even if hide-when-typing triggered.
+                vp.motion(t, 0.0, 0.0);
+                vp.frame();
+            }
+        }
+        let _ = self.conn.flush();
+    }
+
+    fn warp_cursor(&mut self, qh: &QueueHandle<Self>, x: f64, y: f64, [bx, by, bw, bh]: [f64; 4]) {
+        const EXTENT: u32 = 65535;
+        let t = self.start.elapsed().as_millis() as u32;
+        if let Some(vp) = self.virtual_pointer(qh) {
+            let ax = (((x - bx) / bw.max(1.0)).clamp(0.0, 1.0) * EXTENT as f64).round() as u32;
+            let ay = (((y - by) / bh.max(1.0)).clamp(0.0, 1.0) * EXTENT as f64).round() as u32;
+            vp.motion_absolute(t, ax, ay, EXTENT, EXTENT);
+            vp.frame();
+            let _ = self.conn.flush();
+        }
     }
 
     fn wake(&mut self, qh: &QueueHandle<Self>) {
@@ -240,6 +382,7 @@ impl LayerShellHandler for Overlay {
         let first = self.height == 0;
         self.width = cfg.new_size.0.max(1);
         self.height = cfg.new_size.1.max(1);
+        self.set_input();
         if first {
             // map it with one clear frame
             self.animating = true;
@@ -254,15 +397,161 @@ impl ShmHandler for Overlay {
     }
 }
 
+impl SeatHandler for Overlay {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.seat.is_none() {
+            self.seat = Some(seat);
+        }
+    }
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            if self.seat.is_none() {
+                self.seat = Some(seat.clone());
+            }
+            self.pointer = self.seats.get_pointer(qh, &seat).ok();
+            if let (Some(shapes), Some(pointer)) = (&self.shapes, &self.pointer) {
+                self.shape = Some(shapes.get_shape_device(pointer, qh));
+            }
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Pointer
+            && let Some(p) = self.pointer.take()
+        {
+            if let Some(s) = self.shape.take() {
+                s.destroy();
+            }
+            p.release();
+            self.entered = None;
+            *ON_EDGE.lock().unwrap() = None;
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.seat.as_ref() == Some(&seat) {
+            self.seat = None;
+            self.vpointer = None;
+        }
+    }
+}
+
+impl PointerHandler for Overlay {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for ev in events {
+            if self.layer.as_ref().is_none_or(|l| l.wl_surface() != &ev.surface) {
+                continue; // of a surface since replaced
+            }
+            let at = match ev.kind {
+                PointerEventKind::Enter { serial } => {
+                    self.entered = Some(serial);
+                    self.set_cursor();
+                    let _ = conn.flush();
+                    self.strip_at(ev.position)
+                }
+                PointerEventKind::Motion { .. } => self.strip_at(ev.position),
+                PointerEventKind::Leave { .. } => {
+                    self.entered = None;
+                    None
+                }
+                _ => continue,
+            };
+            *ON_EDGE.lock().unwrap() = at;
+        }
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for Overlay {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrVirtualPointerManagerV1,
+        _: <ZwlrVirtualPointerManagerV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwlrVirtualPointerV1, ()> for Overlay {
+    fn event(
+        _: &mut Self,
+        _: &ZwlrVirtualPointerV1,
+        _: <ZwlrVirtualPointerV1 as wayland_client::Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 impl ProvidesRegistryState for Overlay {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState];
+    registry_handlers![OutputState, SeatState];
 }
 
 delegate_compositor!(Overlay);
 delegate_output!(Overlay);
 delegate_shm!(Overlay);
 delegate_layer!(Overlay);
+delegate_seat!(Overlay);
+delegate_pointer!(Overlay);
 delegate_registry!(Overlay);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::niri::Niri;
+    use std::time::Duration;
+
+    /// Moves the real cursor: run it by hand, in a Niri session, without touching the mouse.
+    #[test]
+    #[ignore]
+    fn notices_the_cursor_on_each_edge() {
+        let niri = Niri::new().unwrap();
+        for edge in [Edge::Right, Edge::Left, Edge::Top, Edge::Bottom] {
+            let m = niri.edge_monitor(edge).unwrap();
+            let tx = spawn(edge, m.name.clone(), true);
+            let wait = || std::thread::sleep(Duration::from_millis(400));
+            let warp = |x: f64, y: f64| {
+                let bounds = niri.bounds();
+                tx.send(Msg::WarpCursor { x, y, bounds }).unwrap();
+                wait();
+            };
+            wait();
+            let along = m.length(edge) / 3.0;
+            let (x, y) = m.just_inside(edge, along);
+            warp(x, y);
+            assert_eq!(on_edge(), None, "{edge:?}: just inside");
+            // the last pixel, where the mouse stops; past it Niri has no output for a warp
+            match edge {
+                Edge::Left => warp(m.x, y),
+                Edge::Right => warp(m.x + m.w - 1.0, y),
+                Edge::Top => warp(x, m.y),
+                Edge::Bottom => warp(x, m.y + m.h - 1.0),
+            }
+            let at = on_edge().unwrap_or_else(|| panic!("{edge:?}: not noticed"));
+            assert!((at - along).abs() < 2.0, "{edge:?}: {at}, not {along}");
+            tx.send(Msg::HideCursor(true)).unwrap();
+            wait();
+            tx.send(Msg::HideCursor(false)).unwrap();
+            warp(x, y);
+            assert_eq!(on_edge(), None, "{edge:?}: back inside");
+        }
+    }
+}

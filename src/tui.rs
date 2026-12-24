@@ -14,7 +14,7 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Sparkline};
 
-use crate::hypr::Edge;
+use crate::compositor::Edge;
 use crate::phone::Phone;
 
 const LOG_LINES: usize = 200;
