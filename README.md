@@ -35,7 +35,7 @@ the pointer.
 
 | | |
 |---|---|
-| Laptop | Linux with [Hyprland](https://hypr.land) (cursor position, hiding and warping go through its IPC), Rust 1.88+, `adb`, [wl-clipboard](https://github.com/bugaevc/wl-clipboard) for the shared clipboard |
+| Laptop | Linux with [Hyprland](https://hypr.land) or [niri](https://github.com/niri-wm/niri) with a `CursorPosition` IPC request (niri 26.04 needs a patch for it), Rust 1.88+, `adb`, [wl-clipboard](https://github.com/bugaevc/wl-clipboard) for the shared clipboard |
 | Phone | Android 11+ reachable over adb (USB, wireless debugging, or `adb tcpip` over e.g. Tailscale) |
 
 ## Install
@@ -91,7 +91,7 @@ gecis --demo                       # just play the laptop's film: no sudo, no ph
 - `Ctrl+C` quits.
 
 Reading keyboards needs root (or the `input` group). Under `sudo`, gecis opens the input devices and then drops back
-to the invoking user, so Wayland, Hyprland and adb all run as you. While input is on the phone, the laptop's
+to the invoking user, so Wayland, Hyprland/Niri and adb all run as you. While input is on the phone, the laptop's
 keyboards and touchpad are grabbed, so nothing reaches the desktop.
 
 Without a serial, gecis prefers an `ip:port` entry of `adb devices` (it can reconnect those itself), else the first.
@@ -165,11 +165,13 @@ src/
   phone.rs      adb: the hid stream, the app's control socket and the clipboard helper; reconnects and pings
   input.rs      evdev: finding devices, following touchpads and mice
   hid.rs        HID descriptors and key tables
-  hypr.rs       Hyprland IPC, edges and monitors
+  compositor.rs edges, monitors, and which compositor to talk to
+  hypr.rs       Hyprland IPC: monitors, cursor position, hide and warp
+  niri.rs       niri IPC: outputs and cursor position
   clip.rs       the shared clipboard, through wl-clipboard
   apk.rs        --install-apk: downloads the app and installs it
   tui.rs        --tui: the status screen
-  overlay.rs    the layer-shell surface
+  overlay.rs    the layer-shell surface (and hiding and warping the cursor on niri)
   membrane.rs   the film: a damped spring, rendered in software
 android/        the Gecis app (no dependencies beyond the Android framework)
 ```
