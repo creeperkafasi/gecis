@@ -176,6 +176,12 @@ src/
 android/        the Gecis app (no dependencies beyond the Android framework)
 ```
 
+## Thanks
+
+- [Jeoalist](https://github.com/Jeoalist): the idea and the flow of `--install-apk`, from
+  [their fork](https://github.com/Jeoalist/gecis), which also has a GTK4 window and PC-to-PC crossing
+- [emrec112](https://github.com/emrec112): niri support
+
 ## License
 
 [GPL-3.0](LICENSE). The AI:X mark is from [0rwx.com](https://0rwx.com) and is in the public domain: this project was
