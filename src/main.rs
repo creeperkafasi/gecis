@@ -269,7 +269,7 @@ fn main() -> Result<()> {
 
     let comp = Compositor::new()?;
     let mon = comp.edge_monitor(edge).context("reading monitors from compositor")?;
-    let overlay = overlay::spawn(edge, mon.name.clone());
+    let overlay = overlay::spawn(edge, mon.name.clone(), matches!(comp, Compositor::Niri(_)));
 
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
@@ -385,7 +385,7 @@ fn where_(side: Edge) -> &'static str {
 fn demo(edge: Edge) -> Result<()> {
     let comp = Compositor::new()?;
     let mon = comp.edge_monitor(edge)?;
-    let overlay = overlay::spawn(edge, mon.name.clone());
+    let overlay = overlay::spawn(edge, mon.name.clone(), false);
     let y = (mon.length(edge) / 2.0) as f32;
     std::thread::sleep(Duration::from_millis(500));
     for i in 0..=60 {
@@ -541,8 +541,7 @@ impl App {
             return;
         }
         let at_edge = if into > 0.0 {
-            let (x, y) = self.cursor_pos();
-            self.mon.on_edge(self.edge, x, y)
+            self.cursor_on_edge()
         } else {
             Some(self.push_y) // easing off: wherever it was
         };
@@ -577,7 +576,8 @@ impl App {
         self.publish();
     }
 
-    fn cursor_pos(&mut self) -> (f64, f64) {
+    /// Where along the crossing edge the cursor is, if it is on it.
+    fn cursor_on_edge(&mut self) -> Option<f64> {
         let now = Instant::now();
         if now - self.mon_checked > Duration::from_secs(3) {
             self.mon_checked = now;
@@ -585,12 +585,15 @@ impl App {
                 self.mon = m;
             }
         }
-        if now - self.cursor.0 > Duration::from_millis(4)
-            && let Ok(p) = self.comp.cursor()
-        {
-            self.cursor = (now, p);
+        if now - self.cursor.0 > Duration::from_millis(4) {
+            match self.comp.cursor() {
+                Some(Ok(p)) => self.cursor = (now, p),
+                Some(Err(_)) => {}
+                None => return overlay::on_edge(),
+            }
         }
-        self.cursor.1
+        let (x, y) = self.cursor.1;
+        self.mon.on_edge(self.edge, x, y)
     }
 
     /// Shows the pressure on the edge being pushed.

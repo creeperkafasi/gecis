@@ -95,9 +95,9 @@ impl Monitor {
     pub fn just_inside(&self, edge: Edge, along: f64) -> (f64, f64) {
         let along = along.clamp(0.0, self.length(edge) - 1.0);
         match edge {
-            Edge::Left => (self.x + 2.0, self.y + along),
+            Edge::Left => (self.x + 3.0, self.y + along),
             Edge::Right => (self.x + self.w - 3.0, self.y + along),
-            Edge::Top => (self.x + along, self.y + 2.0),
+            Edge::Top => (self.x + along, self.y + 3.0),
             Edge::Bottom => (self.x + along, self.y + self.h - 3.0),
         }
     }
@@ -146,10 +146,12 @@ impl Compositor {
         }
     }
 
-    pub fn cursor(&self) -> Result<(f64, f64)> {
+    /// Where the cursor is, if the compositor says; on Niri the overlay notices it on the edge instead
+    /// ([overlay::on_edge]).
+    pub fn cursor(&self) -> Option<Result<(f64, f64)>> {
         match self {
-            Self::Hypr(h) => h.cursor(),
-            Self::Niri(n) => n.cursor(),
+            Self::Hypr(h) => Some(h.cursor()),
+            Self::Niri(_) => None,
         }
     }
 

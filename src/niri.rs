@@ -1,22 +1,19 @@
-//! Niri's IPC socket: where the cursor is and the monitor whose outer side is the crossing edge.
-//! Cursor hiding and warping go through Wayland (layer-shell cursor surface + `zwlr_virtual_pointer_v1`) in `overlay.rs`.
+//! Niri's IPC socket: the monitor whose outer side is the crossing edge.
+//! The cursor goes through Wayland, in `overlay.rs`: the overlay notices it on the edge, hides it and warps it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use crate::compositor::{Edge, Monitor, pick_edge_monitor};
 
 pub struct Niri {
     socket: PathBuf,
-    /// Output logical origins `(x, y)` so output-local `CursorPosition` maps to global coordinates.
-    origins: RefCell<HashMap<String, (f64, f64)>>,
     /// Global bounding rectangle `[x, y, w, h]` across all active outputs, for `zwlr_virtual_pointer_v1`.
     bounds: RefCell<[f64; 4]>,
 }
@@ -24,19 +21,10 @@ pub struct Niri {
 impl Niri {
     pub fn new() -> Result<Niri> {
         let socket = PathBuf::from(std::env::var_os("NIRI_SOCKET").context("not running under Niri")?);
-        let niri = Niri {
+        Ok(Niri {
             socket,
-            origins: RefCell::new(HashMap::new()),
             bounds: RefCell::new([0.0, 0.0, 1.0, 1.0]),
-        };
-        // Verify Niri supports the CursorPosition IPC request upfront.
-        if let Err(e) = niri.request("\"CursorPosition\"") {
-            bail!(
-                "Niri CursorPosition IPC unavailable ({e:#}); \
-                 ensure niri is built with the CursorPosition IPC patch"
-            );
-        }
-        Ok(niri)
+        })
     }
 
     fn request(&self, req: &str) -> Result<Value> {
@@ -58,8 +46,7 @@ impl Niri {
 
     fn fetch_monitors(&self) -> Result<Vec<Monitor>> {
         let v = self.request("\"Outputs\"")?;
-        let (mons, origins, bounds) = parse_outputs(&v)?;
-        *self.origins.borrow_mut() = origins;
+        let (mons, bounds) = parse_outputs(&v)?;
         if let Some(b) = bounds {
             *self.bounds.borrow_mut() = b;
         }
@@ -74,32 +61,14 @@ impl Niri {
         let mons = self.fetch_monitors()?;
         pick_edge_monitor(mons, edge)
     }
-
-    pub fn cursor(&self) -> Result<(f64, f64)> {
-        let v = self.request("\"CursorPosition\"")?;
-        let (output, lx, ly) = parse_cursor(&v)?;
-
-        let origin = self.origins.borrow().get(&output).copied();
-        let (ox, oy) = match origin {
-            Some(o) => o,
-            None => {
-                let _ = self.fetch_monitors();
-                self.origins.borrow().get(&output).copied().unwrap_or((0.0, 0.0))
-            }
-        };
-        Ok((ox + lx, oy + ly))
-    }
 }
 
-type ParsedOutputs = (Vec<Monitor>, HashMap<String, (f64, f64)>, Option<[f64; 4]>);
-
-fn parse_outputs(v: &Value) -> Result<ParsedOutputs> {
+fn parse_outputs(v: &Value) -> Result<(Vec<Monitor>, Option<[f64; 4]>)> {
     let outputs = v
         .get("Outputs")
         .and_then(|o| o.as_object())
         .ok_or_else(|| anyhow!("no outputs in Niri reply"))?;
 
-    let mut origins = HashMap::new();
     let mut mons = Vec::new();
     let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
     let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
@@ -117,24 +86,10 @@ fn parse_outputs(v: &Value) -> Result<ParsedOutputs> {
         min_y = min_y.min(y);
         max_x = max_x.max(x + w);
         max_y = max_y.max(y + h);
-        origins.insert(name.clone(), (x, y));
         mons.push(Monitor { name, x, y, w, h });
     }
     let bounds = (!mons.is_empty()).then(|| [min_x, min_y, (max_x - min_x).max(1.0), (max_y - min_y).max(1.0)]);
-    Ok((mons, origins, bounds))
-}
-
-fn parse_cursor(v: &Value) -> Result<(String, f64, f64)> {
-    let c = v
-        .get("CursorPosition")
-        .ok_or_else(|| anyhow!("missing CursorPosition field"))?;
-    if c.is_null() {
-        bail!("cursor is not on any output");
-    }
-    let output = c["output"].as_str().unwrap_or("").to_string();
-    let lx = c["x"].as_f64().unwrap_or(0.0);
-    let ly = c["y"].as_f64().unwrap_or(0.0);
-    Ok((output, lx, ly))
+    Ok((mons, bounds))
 }
 
 #[cfg(test)]
@@ -160,22 +115,10 @@ mod tests {
                 }
             }
         });
-        let (mons, origins, bounds) = parse_outputs(&reply).unwrap();
+        let (mons, bounds) = parse_outputs(&reply).unwrap();
         assert_eq!(mons.len(), 2);
-        assert_eq!(origins["eDP-1"], (0.0, 360.0));
         assert_eq!(bounds, Some([0.0, 0.0, 4480.0, 1440.0]));
         assert_eq!(pick_edge_monitor(mons.clone(), Edge::Left).unwrap().name, "eDP-1");
         assert_eq!(pick_edge_monitor(mons, Edge::Right).unwrap().name, "DP-1");
-    }
-
-    #[test]
-    fn parses_cursor_reply() {
-        let reply = json!({
-            "CursorPosition": { "output": "DP-1", "x": 100.5, "y": 200.25 }
-        });
-        let (out, x, y) = parse_cursor(&reply).unwrap();
-        assert_eq!(out, "DP-1");
-        assert_eq!((x, y), (100.5, 200.25));
-        assert!(parse_cursor(&json!({ "CursorPosition": null })).is_err());
     }
 }
