@@ -18,9 +18,13 @@
 //! accessibility service ("Gecis edge") draws the phone's side of the film and reports when the pointer reaches the
 //! phone's edge; without it input still crosses (Right Ctrl), just not by pushing back.
 //!
+//! The clipboard is shared: text, images and files copied on either side can be pasted on the other.
+//!
 //! Reading keyboards needs root or the `input` group. Under sudo, gecis opens the devices and then drops back to the
 //! invoking user, so Wayland, Hyprland and adb run as you (start adb first with a plain `adb devices`).
 
+mod apk;
+mod clip;
 mod hid;
 mod hypr;
 mod input;
@@ -186,6 +190,7 @@ fn main() -> Result<()> {
     let mut serial = std::env::var("ANDROID_SERIAL").ok();
     let mut edge = Edge::Right;
     let mut demo_only = false;
+    let mut install_apk = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -196,14 +201,24 @@ fn main() -> Result<()> {
                 }
             }
             "--demo" => demo_only = true,
+            "--install-apk" => install_apk = true,
             "-h" | "--help" => {
-                println!("usage: sudo gecis [--edge left|right|top|bottom] [adb serial]");
+                println!(
+                    "usage: gecis [--edge left|right|top|bottom] [adb serial]   (sudo, or the `input` group)\n       \
+                     gecis --install-apk [adb serial]   the app onto the phone\n       \
+                     gecis --demo [--edge …]            just the film"
+                );
                 return Ok(());
             }
+            s if s.starts_with('-') => bail!("unknown option {s} (see --help)"),
             s => serial = Some(s.to_string()),
         }
     }
 
+    if install_apk {
+        drop_privileges()?;
+        return apk::install(serial.as_deref());
+    }
     if demo_only {
         return demo(edge);
     }
@@ -241,6 +256,7 @@ fn main() -> Result<()> {
     });
     let (tx, rx) = mpsc::channel();
     let phone = Phone::start(serial, touchpad, edge, tx, wake);
+    clip::watch(phone.clone());
 
     for (kind, label) in [("keyboard", "keyboards"), ("touchpad", "touchpads"), ("mouse", "mice")] {
         let names: Vec<&str> = devices
@@ -595,6 +611,8 @@ impl App {
                     self.place(y);
                 }
             }
+            phone::Event::Clip(text) => clip::copy(text),
+            phone::Event::Files(items) => clip::files(self.phone.clone(), items),
             phone::Event::Cross(y) => {
                 if self.on_phone && self.placing.is_none() {
                     self.push_y = y;

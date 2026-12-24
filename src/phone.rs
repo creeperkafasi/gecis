@@ -5,10 +5,12 @@
 //! - the Gecis app's socket (`adb forward` → `localabstract:gecis`, served by its accessibility service): the
 //!   phone's side of the film, and where the phone's pointer touches its edge.
 //!
-//! A background thread keeps both open: when the stream dies or stalls (wireless adb on a roaming network), it waits
+//! and a third alongside: the shared clipboard's helper, run from the Gecis app's APK as the shell user (Clip.kt).
+//!
+//! A background thread keeps them open: when the stream dies or stalls (wireless adb on a roaming network), it waits
 //! for the phone and reopens it, registering the devices afresh.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -45,6 +47,21 @@ pub enum Event {
     Answering(bool),
     /// the pointer broke back through the phone's edge here (the phone measures that push itself)
     Cross(f64),
+    /// the phone's clipboard changed to this text
+    Clip(String),
+    /// … or to these files or images: (URI, MIME type), read with [Phone::fetch]
+    Files(Vec<(String, String)>),
+}
+
+fn items(v: &Value) -> Vec<(String, String)> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let mime = i["mime"].as_str().unwrap_or("application/octet-stream");
+            Some((i["uri"].as_str()?.to_string(), mime.to_string()))
+        })
+        .collect()
 }
 
 /// An ip:port serial, which `adb connect` can always reach again (unlike a phone adb found over mDNS).
@@ -102,8 +119,11 @@ pub struct Phone {
     side: Edge, // where the phone is until it says otherwise
     stream: Mutex<Option<Stream>>,
     control: Mutex<Option<(TcpStream, u16)>>,
-    answering: AtomicBool, // the Gecis app on `control` is talking
-    heard: Mutex<Instant>, // when it last did
+    clip: Mutex<Option<Child>>,         // the clipboard helper…
+    clip_in: Mutex<Option<ChildStdin>>, // …and where it reads (apart: a write stuck on it mustn't keep it from being killed)
+    answering: AtomicBool,              // the Gecis app on `control` is talking
+    heard: Mutex<Instant>,              // when it last did
+    revived: Mutex<Option<Instant>>,    // when its service was last restarted ([Phone::revive])
     keys: Mutex<Keys>,
     epoch: AtomicU64,
     up: AtomicBool,
@@ -130,8 +150,11 @@ impl Phone {
             side,
             stream: Mutex::new(None),
             control: Mutex::new(None),
+            clip: Mutex::new(None),
+            clip_in: Mutex::new(None),
             answering: AtomicBool::new(false),
             heard: Mutex::new(Instant::now()),
+            revived: Mutex::new(None),
             keys: Mutex::new(Keys::default()),
             epoch: AtomicU64::new(0),
             up: AtomicBool::new(false),
@@ -209,20 +232,30 @@ impl Phone {
         if let Some(s) = self.serial().filter(|s| is_address(s)) {
             self.adb(&["connect", &s], Duration::from_secs(10)); // a no-op when already connected
         }
-        if !self.chosen {
-            // several entries are usually one phone reached two ways: prefer the address, which survives roaming
-            let out = self.adb(&["devices"], PROBE);
-            let listed: Vec<&str> = out
-                .lines()
-                .skip(1)
-                .filter(|l| l.ends_with("\tdevice"))
-                .filter_map(|l| l.split('\t').next())
-                .collect();
-            if let Some(pick) = listed.iter().find(|s| is_address(s)).or(listed.first()) {
-                *self.serial.lock().unwrap() = Some(pick.to_string());
-            }
+        let answers =
+            |serial: &str| run(Command::new("adb").args(["-s", serial, "shell", "echo", "ok"]), PROBE).trim() == "ok";
+        if self.chosen {
+            return self.serial().is_some_and(|s| answers(&s));
         }
-        self.adb(&["shell", "echo", "ok"], PROBE).trim() == "ok"
+        // several entries are usually one phone reached two ways: prefer the address, which survives roaming. Some
+        // can be dead (wireless debugging restarted, and adb still lists the phone's old mDNS name): the first that
+        // answers, then
+        let out = self.adb(&["devices"], PROBE);
+        let listed: Vec<&str> = out
+            .lines()
+            .skip(1)
+            .filter(|l| l.ends_with("\tdevice"))
+            .filter_map(|l| l.split('\t').next())
+            .collect();
+        let pick = listed
+            .iter()
+            .filter(|s| is_address(s))
+            .chain(listed.iter().filter(|s| !is_address(s)))
+            .find(|s| answers(s));
+        if let Some(pick) = pick {
+            *self.serial.lock().unwrap() = Some(pick.to_string());
+        }
+        pick.is_some()
     }
 
     fn open(self: &Arc<Self>) {
@@ -291,7 +324,149 @@ impl Phone {
             self.serial().unwrap_or("adb default".into())
         );
         self.emit(Event::Up(true));
+        // lets the app's own Restart button bring its edge service back once the system has killed it
+        self.adb(
+            &[
+                "shell",
+                "pm",
+                "grant",
+                "dev.denizt.gecis",
+                "android.permission.WRITE_SECURE_SETTINGS",
+            ],
+            PROBE,
+        );
         self.connect_control();
+        self.open_clip();
+    }
+
+    fn open_clip(self: &Arc<Self>) {
+        let out = self.adb(&["shell", "pm", "path", "dev.denizt.gecis"], PROBE);
+        let Some(apk) = out.lines().find_map(|l| l.trim().strip_prefix("package:")) else {
+            println!("the Gecis app isn't installed: no shared clipboard");
+            return;
+        };
+        let mut cmd = Command::new("adb");
+        if let Some(s) = self.serial() {
+            cmd.args(["-s", &s]);
+        }
+        let classpath = format!("CLASSPATH={apk}");
+        let Ok(mut child) = cmd
+            .args(["shell", &classpath, "app_process", "/", "dev.denizt.gecis.Clip"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let stdout = child.stdout.take().unwrap();
+        *self.clip_in.lock().unwrap() = child.stdin.take();
+        if let Some(mut old) = self.clip.lock().unwrap().replace(child) {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        let p = self.clone();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                match v["t"].as_str() {
+                    Some("clip") => {
+                        if let Some(text) = v["text"].as_str() {
+                            p.emit(Event::Clip(text.to_string()));
+                        }
+                    }
+                    Some("files") => {
+                        let items = items(&v["items"]);
+                        if !items.is_empty() {
+                            p.emit(Event::Files(items));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn close_clip(&self) {
+        if let Some(mut c) = self.clip.lock().unwrap().take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        *self.clip_in.lock().unwrap() = None;
+    }
+
+    /// The laptop's clipboard changed to this text: the phone's too. Blocks while adb is slow to take it.
+    pub fn clip(&self, text: &str) {
+        self.clip_send(json!({"t": "set", "text": text}));
+    }
+
+    /// … or to these files, already [put](Phone::put) on the phone: (URI, MIME type).
+    pub fn clip_files(&self, items: &[(String, String)]) {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|(uri, mime)| json!({"uri": uri, "mime": mime}))
+            .collect();
+        self.clip_send(json!({"t": "files", "items": items}));
+    }
+
+    fn clip_send(&self, msg: Value) {
+        let mut data = serde_json::to_vec(&msg).unwrap();
+        data.push(b'\n');
+        if let Some(w) = self.clip_in.lock().unwrap().as_mut() {
+            let _ = w.write_all(&data);
+        }
+    }
+
+    /// Runs the phone's `content` tool (as the shell user) with `input` on its stdin and its stdout to `output`; its
+    /// stdout if piped, None if it failed (it says so on stderr, and exits 0 regardless).
+    fn content(&self, args: &[&str], input: Option<&mut dyn Read>, output: Stdio) -> Option<Vec<u8>> {
+        let mut cmd = Command::new("adb");
+        if let Some(s) = self.serial() {
+            cmd.args(["-s", &s]);
+        }
+        cmd.args(["shell", "-T", "content"]); // -T: no tty, so the bytes go through untouched
+        for a in args {
+            cmd.arg(format!("'{}'", a.replace('\'', r"'\''"))); // the phone's shell splits them again
+        }
+        let mut child = cmd
+            .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(output)
+            .stderr(Stdio::piped())
+            .spawn()
+            .ok()?;
+        if let Some(r) = input {
+            let mut w = child.stdin.take().unwrap();
+            if std::io::copy(r, &mut w).is_err() {
+                let _ = child.kill();
+            }
+        }
+        let out = child.wait_with_output().ok()?;
+        (out.status.success() && out.stderr.is_empty()).then_some(out.stdout)
+    }
+
+    /// Writes a file to the phone at this URI (the Gecis app's provider, ClipFiles.kt).
+    pub fn put(&self, uri: &str, data: &mut dyn Read) -> bool {
+        self.content(&["write", "--uri", uri], Some(data), Stdio::null())
+            .is_some()
+    }
+
+    /// Reads a file the phone's clipboard holds, into `to` (piped: returned).
+    pub fn fetch(&self, uri: &str, to: Stdio) -> Option<Vec<u8>> {
+        self.content(&["read", "--uri", uri], None, to)
+    }
+
+    /// The file name a URI's provider gives it.
+    pub fn name(&self, uri: &str) -> Option<String> {
+        let out = self.content(
+            &["query", "--uri", uri, "--projection", "_display_name"],
+            None,
+            Stdio::piped(),
+        )?;
+        let out = String::from_utf8_lossy(&out);
+        let name = out.lines().next()?.split_once("_display_name=")?.1.trim();
+        (!name.is_empty() && name != "NULL").then(|| name.to_string())
     }
 
     fn lose(&self, epoch: u64) {
@@ -308,6 +483,7 @@ impl Phone {
             let _ = s.child.wait();
         }
         self.drop_control();
+        self.close_clip();
         if !self.stopping.load(Ordering::SeqCst) {
             println!("phone connection lost; reconnecting…");
             self.emit(Event::Up(false));
@@ -372,11 +548,13 @@ impl Phone {
         });
         let p = self.clone();
         thread::spawn(move || {
+            let mut answered = false;
             for line in BufReader::new(reader).lines() {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
+                answered = true;
                 *p.heard.lock().unwrap() = Instant::now();
                 if !p.answering.swap(true, Ordering::SeqCst) {
                     println!("Gecis app connected: the phone's side of the edge is live");
@@ -399,7 +577,38 @@ impl Phone {
             }
             // the Gecis app's service isn't running (accessibility service off?) or went away: retried on the heartbeat
             p.drop_control_if(port);
+            if !answered {
+                p.revive();
+            }
         });
+    }
+
+    /// The Gecis app's socket refused us though its edge service is turned on: turns it off and on again. After
+    /// Android kills the app, the service can stay enabled but never bound again ("crashed"), or bound without its
+    /// socket.
+    fn revive(&self) {
+        const SERVICE: &str = "dev.denizt.gecis/dev.denizt.gecis.EdgeService";
+        {
+            let mut last = self.revived.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_secs(20)) {
+                return;
+            }
+            *last = Some(Instant::now());
+        }
+        let key = "enabled_accessibility_services";
+        let on = self
+            .adb(&["shell", "settings", "get", "secure", key], PROBE)
+            .trim()
+            .to_string();
+        if !on.split(':').any(|s| s == SERVICE) {
+            return; // turned off, or not installed: that's for the person to do
+        }
+        let off: Vec<&str> = on.split(':').filter(|s| !s.is_empty() && *s != SERVICE).collect();
+        let off = off.join(":");
+        // one command, so losing the link in between can't leave it off; apart, or the system may only see the second
+        let restart = format!("settings put secure {key} '{off}'; sleep 1; settings put secure {key} '{on}'");
+        self.adb(&["shell", &restart], Duration::from_secs(10));
+        println!("the Gecis app's edge service wasn't answering: restarted it");
     }
 
     /// Drops the connection to the Gecis app if it is still the one on `port`.
@@ -519,6 +728,7 @@ impl Phone {
         self.release_keys();
         self.stopping.store(true, Ordering::SeqCst);
         self.drop_control();
+        self.close_clip();
         if let Some(mut s) = self.stream.lock().unwrap().take() {
             drop(s.stdin);
             let start = Instant::now();

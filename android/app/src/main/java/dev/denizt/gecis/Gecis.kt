@@ -2,6 +2,7 @@ package dev.denizt.gecis
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -52,6 +53,7 @@ import kotlin.math.sqrt
 object Gecis {
     private const val SOCKET = "gecis"
     private const val SHELL_UID = 2000
+    const val EDGE_ACTION = "dev.denizt.gecis.action.EDGE" // to migest: extras "edge" (left/right/top/bottom), "on"
 
     private val main = Handler(Looper.getMainLooper())
     private var server: LocalServerSocket? = null
@@ -78,6 +80,7 @@ object Gecis {
     }
     private var service: AccessibilityService? = null
     private var strip: View? = null
+    private var here = false // the laptop's input is on the phone: the strip is up
     private var film: Film? = null
     /** Where the phone can be, seen from the laptop's screen. */
     val SIDES = listOf("left", "right", "top", "bottom")
@@ -186,10 +189,7 @@ object Gecis {
             pressure = max(0f, pressure + 2f * into / resist)
         } else return
         if (pressure >= 1f) {
-            active = false // until the laptop gives the pointer back
-            pressure = 0f
-            film?.burst(along)
-            send(JSONObject().put("t", "cross").put("y", along.toDouble()))
+            cross(along)
             return
         }
         showPressure()
@@ -197,6 +197,14 @@ object Gecis {
             leaking = true
             main.postDelayed(::leak, 16)
         }
+    }
+
+    /** The pointer goes back to the laptop, through the edge here. */
+    private fun cross(along: Float) {
+        active = false // until the laptop gives the pointer back
+        pressure = 0f
+        film?.burst(along)
+        send(JSONObject().put("t", "cross").put("y", along.toDouble()))
     }
 
     private fun leak() {
@@ -235,6 +243,7 @@ object Gecis {
                 // what we remember, else the laptop's guess
                 val s = service ?: return
                 lastEdge = Float.NaN // a new laptop: tell it afresh
+                here = false
                 side = prefs(s).getString("side", null) ?: m.optString("side", "right").takeIf { it in SIDES } ?: "right"
                 show()
                 sendScreen()
@@ -243,12 +252,16 @@ object Gecis {
             "ping" -> send(JSONObject().put("t", "pong"))
             "active" -> {
                 active = m.optBoolean("on")
+                reach(active)
                 armedAt = SystemClock.uptimeMillis()
                 letGo()
             }
             "push" -> film?.push(m.optDouble("y").toFloat(), m.optDouble("p").toFloat())
             "burst" -> film?.burst(m.optDouble("y").toFloat())
-            "arrive" -> film?.arrive(m.optDouble("y").toFloat())
+            "arrive" -> {
+                reach(true) // placement reads where the pointer lands on the strip
+                film?.arrive(m.optDouble("y").toFloat())
+            }
         }
     }
 
@@ -295,6 +308,23 @@ object Gecis {
         val f = Film(s, facing).apply { visibility = View.GONE }
         wm.addView(f, overlay(WindowManager.LayoutParams.MATCH_PARENT, touchable = false)) // the whole screen: the shockwave crosses it
         film = f
+        if (here) addStrip()
+        s.getSystemService(DisplayManager::class.java).registerDisplayListener(displays, main)
+    }
+
+    /** The strip is up only while the laptop's input is here: a window that takes hover takes touches too, and the rest
+     *  of the time the edge belongs to fingers (edge swipes, a gesture app's zones). */
+    private fun reach(on: Boolean) {
+        here = on
+        if (on) {
+            if (strip == null) addStrip()
+        } else {
+            removeStrip()
+        }
+    }
+
+    private fun addStrip() {
+        val s = service ?: return
         // the pointer can't leave the screen, so on the edge it sits over this strip; hover is all it takes
         val e = View(s)
         val sideways = facing == "left" || facing == "right"
@@ -314,17 +344,31 @@ object Gecis {
             }
             true
         }
-        wm.addView(e, overlay(2, touchable = true))
+        s.getSystemService(WindowManager::class.java).addView(e, overlay(2, touchable = true))
         strip = e
-        s.getSystemService(DisplayManager::class.java).registerDisplayListener(displays, main)
+        announce(s, true)
+    }
+
+    /** Tells migest (a gesture app with its own edge overlays) to step off our edge while the strip is up: overlays
+     *  stack by app, not by when they were added, so one of its would sit over the strip and take the hover. */
+    private fun announce(s: Context, on: Boolean) = s.sendBroadcast(
+        Intent(EDGE_ACTION).setPackage("dev.denizt.migest").putExtra("edge", facing).putExtra("on", on),
+    )
+
+    private fun removeStrip() {
+        val s = service ?: return
+        val e = strip ?: return
+        try { s.getSystemService(WindowManager::class.java).removeView(e) } catch (_: Exception) {}
+        strip = null
+        announce(s, false)
+        sendEdge(Float.NaN) // gone from under the pointer without a hover exit
     }
 
     private fun hide() {
         val s = service ?: return
         val wm = s.getSystemService(WindowManager::class.java)
-        strip?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+        removeStrip()
         film?.let { try { wm.removeView(it) } catch (_: Exception) {} }
-        strip = null
         film = null
         s.getSystemService(DisplayManager::class.java).unregisterDisplayListener(displays)
     }

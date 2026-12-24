@@ -5,7 +5,9 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -16,12 +18,16 @@ import android.widget.ScrollView
 import android.widget.TextView
 
 /**
- * Status and setup: is the edge service on (and a button to its settings), is the laptop connected, and which side of
- * the laptop's screen the phone is on, settable here as well as by the NFC stickers.
+ * Status and setup: is the edge service on and running (and a button to its settings, or to restart it), is the app spared battery optimization (so
+ * the system doesn't kill the service), is the laptop connected, and which side of the laptop's screen the phone is
+ * on, settable here as well as by the NFC stickers.
  */
 class MainActivity : Activity() {
     private lateinit var service: TextView
     private lateinit var serviceButton: Button
+    private lateinit var restartButton: Button
+    private lateinit var battery: TextView
+    private lateinit var batteryButton: Button
     private lateinit var laptop: TextView
     private val sides = mutableMapOf<String, Button>()
 
@@ -44,6 +50,25 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
         col.addView(serviceButton, gap(10))
+        restartButton = button("Restart edge service") {
+            if (EdgeService.restart(this)) {
+                service.text = "Restarting…"
+                service.postDelayed({ refresh() }, 1500)
+            } else {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) // no permission: turn it off and on there
+            }
+        }
+        col.addView(restartButton, gap(10))
+
+        col.addView(text("BATTERY", 12f, OVERLAY, bold = true), gap(28))
+        battery = text("", 16f, TEXT)
+        col.addView(battery, gap(6))
+        batteryButton = button("Turn off battery optimization") {
+            val ask = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+            val details = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
+            startActivity(if (ask.resolveActivity(packageManager) != null) ask else details)
+        }
+        col.addView(batteryButton, gap(10))
 
         col.addView(text("COMPUTER", 12f, OVERLAY, bold = true), gap(28))
         laptop = text("", 16f, TEXT)
@@ -101,13 +126,23 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         val on = EdgeService.enabled(this)
-        service.text = if (on) "On" else "Off: turn on \"Gecis edge\" under Installed apps / Downloaded apps"
-        service.setTextColor(if (on) GREEN else PEACH)
+        val running = on && Gecis.running
+        service.text = when {
+            running -> "On"
+            on -> "On, but not running: the system stopped it"
+            else -> "Off: turn on \"Gecis edge\" under Installed apps / Downloaded apps"
+        }
+        service.setTextColor(if (running) GREEN else PEACH)
         serviceButton.visibility = if (on) View.GONE else View.VISIBLE
+        restartButton.visibility = if (on) View.VISIBLE else View.GONE
+        val spared = getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(packageName)
+        battery.text = if (spared) "Unrestricted" else "Optimized: the system may kill the edge service"
+        battery.setTextColor(if (spared) GREEN else PEACH)
+        batteryButton.visibility = if (spared) View.GONE else View.VISIBLE
         laptop.text = when {
             Gecis.connected -> "Connected"
-            on -> "Not connected: run gecis on the computer"
-            else -> "Not connected (the edge service is off)"
+            running -> "Not connected: run gecis on the computer"
+            else -> "Not connected (the edge service isn't running)"
         }
         laptop.setTextColor(if (Gecis.connected) GREEN else SUBTEXT)
         val current = Gecis.side(this)

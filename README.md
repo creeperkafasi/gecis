@@ -24,6 +24,7 @@ the pointer.
 - **Resistance you can feel.** The crossing takes about 14 mm of finger travel past the edge; ease off and the film
   springs back. Both screens draw it: a funnel that stiffens and heats up as you push, a shockwave as you break
   through, a wobbling bulge where the pointer arrives.
+- **One clipboard.** Copy text on either side and paste it on the other.
 - **Any side.** Left, right, above or below the laptop. Tap the phone on an NFC sticker on the back of the lid and
   it remembers where it is.
 - **Robust over Wi-Fi.** Works over USB, wireless debugging or Tailscale, and reconnects by itself. The push back
@@ -34,7 +35,7 @@ the pointer.
 
 | | |
 |---|---|
-| Laptop | Linux with [Hyprland](https://hypr.land) (cursor position, hiding and warping go through its IPC), Rust 1.88+, `adb` |
+| Laptop | Linux with [Hyprland](https://hypr.land) (cursor position, hiding and warping go through its IPC), Rust 1.88+, `adb`, [wl-clipboard](https://github.com/bugaevc/wl-clipboard) for the shared clipboard |
 | Phone | Android 11+ reachable over adb (USB, wireless debugging, or `adb tcpip` over e.g. Tailscale) |
 
 ## Install
@@ -45,9 +46,26 @@ the pointer.
 cargo install --git https://github.com/creeperkafasi/gecis
 ```
 
-or from a checkout, `cargo install --path .`. CI also builds a binary (`gecis-linux-x86_64` artifact).
+or from a checkout, `cargo install --path .`. With Nix, `nix run github:creeperkafasi/gecis`, or on NixOS add the
+flake as an input and import its module:
+
+```nix
+imports = [ inputs.gecis.nixosModules.default ];
+programs.gecis = {
+  enable = true;
+  users = [ "you" ]; # into the `input` group: no sudo, but all their programs can read the keyboard
+};
+```
+
+The Nix package brings its own `adb`, `wl-clipboard`, `file` and `curl`. CI also builds a binary (`gecis-linux-x86_64` artifact).
 
 **Phone**
+
+```sh
+gecis --install-apk                # downloads this version's APK from Releases the first time (needs curl)
+```
+
+or build it:
 
 ```sh
 cd android && ./gradlew assembleRelease
@@ -124,6 +142,11 @@ also pick the side in the Gecis app. Without a sticker:
 - **Coming back.** The pointer can't leave the phone's screen, so on the edge it hovers over the strip. Pinned there,
   it doesn't move, but its hover events still carry the motion Android was asked to apply (`AXIS_RELATIVE_X/Y`).
   The phone adds that up into pressure, draws the film itself, and tells gecis when it breaks through.
+- **The clipboard.** `wl-paste --watch` reports each change on the laptop, and its text goes to the phone. Android
+  doesn't let an app in the background read the clipboard, but it lets the shell, so gecis runs a small helper from the
+  Gecis APK as the shell user (`app_process`, as scrcpy does) that sets the phone's clipboard and reports its changes;
+  `wl-copy` puts them on the laptop. Android shows "Shell pasted from your clipboard" once for each copy made on the
+  phone.
 - **Staying safe.** gecis pings the app every second. It won't let the pointer through unless the app answers, and
   brings input back to the laptop if the app stops answering or the phone drops off.
 
@@ -138,10 +161,12 @@ The look is in `src/membrane.rs`; `Gecis.kt` draws the same film, so keep the tw
 ```
 src/
   main.rs       state machine: devices, pressure, crossing, placement
-  phone.rs      adb: the hid stream and the app's control socket, reconnects and pings
+  phone.rs      adb: the hid stream, the app's control socket and the clipboard helper; reconnects and pings
   input.rs      evdev: finding devices, following touchpads and mice
   hid.rs        HID descriptors and key tables
   hypr.rs       Hyprland IPC, edges and monitors
+  clip.rs       the shared clipboard, through wl-clipboard
+  apk.rs        --install-apk: downloads the app and installs it
   overlay.rs    the layer-shell surface
   membrane.rs   the film: a damped spring, rendered in software
 android/        the Gecis app (no dependencies beyond the Android framework)
